@@ -2,7 +2,7 @@
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
-from esphome.components import binary_sensor, sensor, switch, text_sensor, uart, climate
+from esphome.components import binary_sensor, sensor, text_sensor, uart, climate, switch
 from esphome.const import (CONF_ID, CONF_UART_ID, DEVICE_CLASS_CURRENT,
                            DEVICE_CLASS_EMPTY, DEVICE_CLASS_SPEED,
                            DEVICE_CLASS_TEMPERATURE, DEVICE_CLASS_VOLUME,
@@ -11,7 +11,10 @@ from esphome.const import (CONF_ID, CONF_UART_ID, DEVICE_CLASS_CURRENT,
                            UNIT_PERCENT, UNIT_REVOLUTIONS_PER_MINUTE, CONF_DISABLED_BY_DEFAULT)
 
 comfoair_ns = cg.esphome_ns.namespace("comfoair")
-ComfoAirComponent = comfoair_ns.class_("ComfoAirComponent", climate.Climate, cg.Component, uart.UARTDevice)
+ComfoAirComponent = comfoair_ns.class_("ComfoAirComponent",  # pylint: disable=invalid-name
+                                       climate.Climate,
+                                       cg.Component,
+                                       uart.UARTDevice)
 
 DEPENDENCIES = ["uart"]
 AUTO_LOAD = ["sensor", "climate", "binary_sensor", "text_sensor"]
@@ -558,7 +561,7 @@ def to_code(config):
         cg.add(var.set_blue_led_component(blue_led))
     for k, values in helper_comfoair.items():
         for v in values:
-            if not v in config:
+            if v not in config:
                 continue
             sens = None
             if k == "sensor":
