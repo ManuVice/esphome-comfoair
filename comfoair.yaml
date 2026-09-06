@@ -78,8 +78,10 @@ comfoair:
     name: "Lüftungsstufe"
   intake_fan_speed_rpm:
     name: "Zuluft Lüfter RPM"
+    device_class: ""
   exhaust_fan_speed_rpm:
     name: "Abluft Lüfter RPM"
+    device_class: ""
     
   # Temperaturen
   outside_air_temperature:
