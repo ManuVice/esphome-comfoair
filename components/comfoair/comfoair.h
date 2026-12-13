@@ -34,6 +34,10 @@ public:
   }
 
   void control_set_operation_mode(bool exhaust, bool supply) {
+    if (!ventilation_levels_valid_) {
+      ESP_LOGW(TAG, "Current speeds not known yet, ignoring request.");
+      return;
+    }
     ESP_LOGI(TAG, "Setting operation mode target exhaust: %i, supply: %i", exhaust, supply);
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
         exhaust ? ventilation_levels_[0] : (uint8_t)0,
@@ -50,23 +54,36 @@ public:
   }
 
   void control_set_curmode_speeds(int exhaust, int supply) {
-    // Default values: Abw ab 16 - Abw zu 0 - Low ab 47 - Low zu 35 - Middle ab 67 - Middle zu 50 - High ab 87 - High zu 70
-    ESP_LOGI(TAG, "Setting speeds for level %.1f to: %i,%i", ventilation_level->state, exhaust, supply);
+    if (!ventilation_levels_valid_ || ventilation_level == nullptr) {
+      ESP_LOGW(TAG, "Current speeds not known yet, ignoring request.");
+      return;
+    }
+    // Sensor value: 0 = away, 1 = low, 2 = medium, 3 = high
+    const int level = (int) ventilation_level->state;
+    if (level < 0 || level > 3) {
+      ESP_LOGW(TAG, "No speeds for level %i, ignoring request.", level);
+      return;
+    }
+    static const uint8_t EXHAUST_SLOT[4] = {0, 1, 2, 6};
+    static const uint8_t SUPPLY_SLOT[4] = {3, 4, 5, 7};
+
+    // Order: exhaust away/low/mid, supply away/low/mid, exhaust high, supply high
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
-        (ventilation_level->state==0x01) ? ventilation_levels_[0] : (uint8_t)exhaust,
-        (ventilation_level->state==0x02) ? ventilation_levels_[2] : (uint8_t)exhaust,
-        (ventilation_level->state==0x03) ? ventilation_levels_[4] : (uint8_t)exhaust,
-        (ventilation_level->state==0x01) ? ventilation_levels_[1] : (uint8_t)supply,
-        (ventilation_level->state==0x02) ? ventilation_levels_[3] : (uint8_t)supply,
-        (ventilation_level->state==0x03) ? ventilation_levels_[5] : (uint8_t)supply,
-        (ventilation_level->state==0x04) ? ventilation_levels_[6] : (uint8_t)exhaust,
-        (ventilation_level->state==0x04) ? ventilation_levels_[7] : (uint8_t)supply,
-        (uint8_t)0x00
-    };
+        ventilation_levels_[0], ventilation_levels_[2], ventilation_levels_[4],
+        ventilation_levels_[1], ventilation_levels_[3], ventilation_levels_[5],
+        ventilation_levels_[6], ventilation_levels_[7], 0x00};
+    command_data[EXHAUST_SLOT[level]] = (uint8_t) exhaust;
+    command_data[SUPPLY_SLOT[level]] = (uint8_t) supply;
+
+    ESP_LOGI(TAG, "Setting speeds for level %i to: %i,%i", level, exhaust, supply);
     write_command_(CMD_SET_VENTILATION_LEVEL, command_data, sizeof(command_data));
   }
 
   void control_set_speeds(bool exhaust, bool supply, int off, int low, int mid, int high) {
+    if (!ventilation_levels_valid_) {
+      ESP_LOGW(TAG, "Current speeds not known yet, ignoring request.");
+      return;
+    }
     // Default values: Abw ab 16 - Abw zu 0 - Low ab 47 - Low zu 35 - Middle ab 67 - Middle zu 50 - High ab 87 - High zu 70
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
         !exhaust ? ventilation_levels_[0] : (uint8_t)off,
@@ -165,6 +182,10 @@ public:
   }
 
   void update() override {
+    // Skip this cycle (without advancing) while another request is open.
+    if (bus_busy_() || data_index_ != 0 || proxy_data_pending_)
+      return;
+
     switch(update_counter_) {
       case -4:
         write_command_(CMD_GET_BOOTLOADER_VERSION, nullptr, 0);
@@ -216,23 +237,30 @@ public:
   }
 
   void loop() override {
-    // Proxy commands from the display.
-    while(uart_proxy_.available() != 0) {
+    // Drop a frame the unit never finished, so it cannot block the bus forever.
+    if (data_index_ != 0 && millis() - last_rx_ms_ > RX_FRAME_TIMEOUT_MS) {
+      data_index_ = 0;
+      data_encountered_seven_ = false;
+    }
+
+    // Proxy commands from the display. Stop reading while a frame is waiting,
+    // otherwise following bytes overwrite it.
+    while (!proxy_data_pending_ && uart_proxy_.available() != 0) {
       uart_proxy_.read_byte(&proxy_data_[proxy_data_index_]);
-      auto check = check_byte_(proxy_data_, proxy_data_index_);
+      store_raw_(proxy_raw_, proxy_raw_len_, proxy_data_index_, proxy_data_[proxy_data_index_]);
+      auto check = check_byte_(proxy_data_, proxy_data_index_, proxy_encountered_seven_, "PROXY");
       if (!check.has_value()) {
-        ESP_LOGV(TAG, "Proxying command 0x%02X from confosense with %i bytes.", proxy_data_[COMMAND_IDX_MSG_ID], proxy_data_index_+1);
-        if (data_index_ == 0) {
-          write_array(proxy_data_, proxy_data_index_+1);
+        if (proxy_data_[1] == COMMAND_ACK) {
+          // ACKs never wait.
+          write_array(proxy_raw_, proxy_raw_len_);
           flush();
-          proxy_data_index_ = 0;
         } else {
+          ESP_LOGV(TAG, "Queueing command 0x%02X from display.", proxy_data_[COMMAND_IDX_MSG_ID]);
           proxy_data_pending_ = true;
         }
-        break;
+        proxy_data_index_ = 0;
       } else if (!*check) {
-        // wrong data
-        ESP_LOGV(TAG, "Byte %i of received data frame is invalid.", proxy_data_index_);
+        ESP_LOGV(TAG, "Byte %i of display frame is invalid.", proxy_data_index_);
         proxy_data_index_ = 0;
       } else {
         proxy_data_index_++;
@@ -241,34 +269,82 @@ public:
 
     while (available() != 0) {
       read_byte(&data_[data_index_]);
-      auto check = check_byte_(data_, data_index_);
+      last_rx_ms_ = millis();
+
+      // Resynchronize if a new frame or ACK starts inside an incomplete frame.
+      if (data_encountered_seven_) {
+        if (data_[data_index_] == COMMAND_ACK) {
+          // Standalone ACK: 07 F3
+          ESP_LOGV(TAG, "Received ACK while parsing an incomplete frame. Resetting parser.");
+
+          const uint8_t ack[] = {COMMAND_PREFIX, COMMAND_ACK};
+          uart_proxy_.write_array(ack, sizeof(ack));
+          uart_proxy_.flush();
+
+          data_index_ = 0;
+          data_encountered_seven_ = false;
+          ack_received_();
+          continue;
+        }
+
+        if (data_[data_index_] == COMMAND_HEAD) {
+          // New frame: 07 F0. Discard the incomplete frame.
+          ESP_LOGV(TAG, "New frame inside incomplete frame. Resynchronizing.");
+
+          data_[0] = COMMAND_PREFIX;
+          data_[1] = COMMAND_HEAD;
+          data_index_ = 2;
+          data_raw_[0] = COMMAND_PREFIX;
+          data_raw_[1] = COMMAND_HEAD;
+          data_raw_len_ = 2;
+          data_encountered_seven_ = false;
+          continue;
+        }
+      }
+
+      store_raw_(data_raw_, data_raw_len_, data_index_, data_[data_index_]);
+      auto check = check_byte_(
+          data_, data_index_, data_encountered_seven_, "COMFOAIR");
+
       if (!check.has_value()) {
-        // finished
+        // Frame complete.
         ESP_LOGV(TAG, "Response 0x%02X from confosense with %i bytes.", data_[COMMAND_IDX_MSG_ID], data_index_+1);
-        if (data_[COMMAND_ID_ACK] != COMMAND_ACK) {
+        if (data_[COMMAND_ID_ACK] == COMMAND_ACK) {
+          ack_received_();
+        } else {
           parse_data_();
+          busy_for_ms_ = 0;
         }
-        // Proxy result to the display.
-        uart_proxy_.write_array(data_, data_index_+1);
+
+        // Forward the unmodified bytes (including doubled 0x07) to the display.
+        uart_proxy_.write_array(data_raw_, data_raw_len_);
         uart_proxy_.flush();
-        if (proxy_data_pending_) {
-          proxy_data_pending_ = false;
-          write_array(proxy_data_, proxy_data_index_+1);
-          flush();
-          proxy_data_index_ = 0;
-        }
+
         data_index_ = 0;
       } else if (!*check) {
-        // wrong data
+        // Wrong data. A 0x07 here may already be the start of the next frame.
         ESP_LOGV(TAG, "Byte %i of received data frame is invalid.", data_index_);
+        const bool restart = data_index_ >= 1 && data_[data_index_] == COMMAND_PREFIX;
         data_index_ = 0;
+        data_encountered_seven_ = false;
+        if (restart) {
+          data_[0] = data_raw_[0] = COMMAND_PREFIX;
+          data_index_ = data_raw_len_ = 1;
+        }
       } else {
-        // next byte
+        // Next byte
         data_index_++;
       }
     }
-  }
 
+    // Send a queued display request only when no other request is in flight.
+    if (proxy_data_pending_ && data_index_ == 0 && !bus_busy_()) {
+      proxy_data_pending_ = false;
+      write_array(proxy_raw_, proxy_raw_len_);
+      flush();
+      mark_busy_(RESPONSE_TIMEOUT_MS);
+    }
+  }
   float get_setup_priority() const override { return setup_priority::DATA; }
 
   void reset_errors(void) {reset_errors_(false, true);}
@@ -324,8 +400,30 @@ protected:
     }
     write_byte(COMMAND_PREFIX);
     write_byte(COMMAND_TAIL);
+
     flush();
-}
+    mark_busy_(RESPONSE_TIMEOUT_MS);
+  }
+
+  void mark_busy_(uint32_t duration) {
+    busy_since_ms_ = millis();
+    busy_for_ms_ = duration;
+  }
+
+  bool bus_busy_() const { return millis() - busy_since_ms_ < busy_for_ms_; }
+
+  // The data response follows shortly after the ACK; write commands get only the ACK.
+  void ack_received_() {
+    if (bus_busy_())
+      mark_busy_(ACK_TO_RESPONSE_MS);
+  }
+
+  static void store_raw_(uint8_t *raw, uint8_t &len, uint8_t index, uint8_t byte) {
+    if (index == 0)
+      len = 0;
+    if (len < RAW_SIZE)
+      raw[len++] = byte;
+  }
 
   uint8_t comfoair_checksum_(const uint8_t *command_data, uint8_t length) const {
     uint8_t sum = 0xAD;
@@ -356,11 +454,11 @@ protected:
     return sum;
   }
 
-  optional<bool> check_byte_(uint8_t* data, uint8_t &index) {
+  optional<bool> check_byte_(uint8_t* data, uint8_t &index, bool &encountered_seven, const char* source) {
     const uint8_t byte = data[index];
 
     if (index == 0) {
-      encountered_seven_ = false;
+      encountered_seven = false;
       return byte == COMMAND_PREFIX;
     }
 
@@ -384,18 +482,18 @@ protected:
       return false;
     }
 
-    if (index < COMMAND_LEN_HEAD + data_length || encountered_seven_) {
+    if (index < COMMAND_LEN_HEAD + data_length || encountered_seven) {
       if (byte == 0x07) {
-        if (encountered_seven_) {
-          encountered_seven_ = false;
+        if (encountered_seven) {
+          encountered_seven = false;
           index--;
           return true;
         }
-        encountered_seven_ = true;
+        encountered_seven = true;
       } else {
-        if (encountered_seven_)
-            ESP_LOGW(TAG, "No 0x07 after another one encountered %02X instead at index %u.", byte, index);
-        encountered_seven_ = false;
+        if (encountered_seven)
+            ESP_LOGW(TAG, "[%s] No 0x07 after another one encountered %02X instead at index %u.", source, byte, index);
+        encountered_seven = false;
       }
       return true;
     }
@@ -404,12 +502,9 @@ protected:
       // checksum is without checksum bytes
       uint8_t checksum = comfoair_checksum_in_(data + 2, COMMAND_LEN_HEAD + data_length - 2);
       if (checksum != byte) {
-        //ESP_LOG_BUFFER_HEX(TAG, data_, index+1);
-        //[10:58:52][W][comfoair:389]: ComfoAir Checksum doesn't match: 0x07!=0xDD (4 3E 09 FA 07 07 00 00 C8)
-        ESP_LOGW(TAG, "Checksum mismatch: r:0x%02X!=c:0x%02X (l:%d cmd:%02X [%02X  %02X %02X  %02X %02X  %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X])", byte, checksum, data_length, data[COMMAND_IDX_MSG_ID], data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23], data[24], data[25]);
-        // Still can't find what is wrong with those checksums.
-        //if (data[COMMAND_IDX_MSG_ID] == 0x3e || data[COMMAND_IDX_MSG_ID] == 0xe6 || data[COMMAND_IDX_MSG_ID] == 0xec)
-        //  return true;
+        // Occasional mismatches remain: a UART capture showed the unit sending one data byte
+        // more than announced. Such frames are dropped on purpose, the next poll recovers.
+        ESP_LOGW(TAG, "[%s] Checksum mismatch: r:0x%02X!=c:0x%02X (l:%d cmd:%02X [%02X  %02X %02X  %02X %02X  %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X])", source, byte, checksum, data_length, data[COMMAND_IDX_MSG_ID], data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15], data[16], data[17], data[18], data[19], data[20], data[21], data[22], data[23], data[24], data[25]);
         return false;
       }
       return true;
@@ -572,6 +667,7 @@ protected:
         if (msg[5]) ventilation_levels_[5] = msg[5];
         if (msg[10]) ventilation_levels_[6] = msg[10];
         if (msg[11]) ventilation_levels_[7] = msg[11];
+        ventilation_levels_valid_ = true;
         break;
       }
       case RES_GET_FAULTS: {
@@ -909,16 +1005,6 @@ protected:
     }
   }
 
-  void get_temperature_() {
-    if (outside_air_temperature != nullptr ||
-        supply_air_temperature != nullptr ||
-        return_air_temperature != nullptr ||
-        outside_air_temperature != nullptr) {
-      ESP_LOGD(TAG, "getting temperature");
-      write_command_(CMD_GET_TEMPERATURE_STATUS, nullptr, 0);
-    }
-  }
-
   void get_sensor_data_() {
     if (enthalpy_temperature != nullptr) {
       ESP_LOGD(TAG, "getting sensor data");
@@ -963,13 +1049,27 @@ protected:
   uint8_t data_index_{0};
   uint8_t proxy_data_[30];
   uint8_t proxy_data_index_{0};
-  bool encountered_seven_{false};
+  bool proxy_encountered_seven_{false};
+  bool data_encountered_seven_{false};
   bool proxy_data_pending_{false};
 
   int8_t update_counter_{-4};
   const int8_t num_update_counter_elements_{9};
 
-  uint8_t ventilation_levels_[8];
+  uint8_t ventilation_levels_[8]{0};
+  bool ventilation_levels_valid_{false};
+
+  static const uint8_t RAW_SIZE = 64;
+  static const uint32_t RESPONSE_TIMEOUT_MS = 300;
+  static const uint32_t ACK_TO_RESPONSE_MS = 60;
+  static const uint32_t RX_FRAME_TIMEOUT_MS = 100;
+  uint8_t data_raw_[RAW_SIZE];
+  uint8_t data_raw_len_{0};
+  uint8_t proxy_raw_[RAW_SIZE];
+  uint8_t proxy_raw_len_{0};
+  uint32_t busy_since_ms_{0};
+  uint32_t busy_for_ms_{0};
+  uint32_t last_rx_ms_{0};
 
   uint8_t bootloader_version_[13]{0};
   uint8_t firmware_version_[13]{0};
