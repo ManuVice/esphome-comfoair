@@ -51,7 +51,7 @@ public:
 
   void control_set_curmode_speeds(int exhaust, int supply) {
     // Default values: Abw ab 16 - Abw zu 0 - Low ab 47 - Low zu 35 - Middle ab 67 - Middle zu 50 - High ab 87 - High zu 70
-    ESP_LOGI(TAG, "Setting speeds for level %i to: %f,%f", ventilation_level->state, exhaust, supply);
+    ESP_LOGI(TAG, "Setting speeds for level %.1f to: %i,%i", ventilation_level->state, exhaust, supply);
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
         (ventilation_level->state==0x01) ? ventilation_levels_[0] : (uint8_t)exhaust,
         (ventilation_level->state==0x02) ? ventilation_levels_[2] : (uint8_t)exhaust,
