@@ -539,7 +539,7 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
-def to_code(config):
+async def to_code(config):
     """Generates code"""
     proxy_uart = yield cg.get_variable(config[CONF_PROXY_UART_ID])
     var = cg.new_Pvariable(config[CONF_ID])
