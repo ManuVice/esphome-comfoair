@@ -32,7 +32,7 @@ public:
       register_service(&ComfoAirComponent::control_set_speeds, "climate_set_speeds", {"exhaust_fan", "supply_fan", "off", "low", "mid", "high"});
       register_service(&ComfoAirComponent::control_set_curmode_speeds, "climate_set_current_mode_speeds", {"exhaust", "supply"});
   }
-  
+
   void control_set_operation_mode(bool exhaust, bool supply) {
     ESP_LOGI(TAG, "Setting operation mode target exhaust: %i, supply: %i", exhaust, supply);
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
@@ -51,7 +51,7 @@ public:
 
   void control_set_curmode_speeds(int exhaust, int supply) {
     // Default values: Abw ab 16 - Abw zu 0 - Low ab 47 - Low zu 35 - Middle ab 67 - Middle zu 50 - High ab 87 - High zu 70
-    ESP_LOGI(TAG, "Setting speeds for level %i to: %i,%i", ventilation_level->state, exhaust, supply);
+    ESP_LOGI(TAG, "Setting speeds for level %i to: %f,%f", ventilation_level->state, exhaust, supply);
     uint8_t command_data[CMD_SET_VENTILATION_LEVEL_LENGTH] = {
         (ventilation_level->state==0x01) ? ventilation_levels_[0] : (uint8_t)exhaust,
         (ventilation_level->state==0x02) ? ventilation_levels_[2] : (uint8_t)exhaust,
@@ -62,7 +62,7 @@ public:
         (ventilation_level->state==0x04) ? ventilation_levels_[6] : (uint8_t)exhaust,
         (ventilation_level->state==0x04) ? ventilation_levels_[7] : (uint8_t)supply,
         (uint8_t)0x00
-    };  
+    };
     write_command_(CMD_SET_VENTILATION_LEVEL, command_data, sizeof(command_data));
   }
 
@@ -299,13 +299,13 @@ protected:
   }
 
   void set_comfort_temperature_(float temperature) {
-    if (temperature < COMFOAIR_MIN_SUPPORTED_TEMP || 
+    if (temperature < COMFOAIR_MIN_SUPPORTED_TEMP ||
         temperature > COMFOAIR_MAX_SUPPORTED_TEMP) {
-      ESP_LOGI(TAG, "Ignoring invalid temperature request: %i", temperature);
+            ESP_LOGI(TAG, "Ignoring invalid temperature request: %.1f", temperature);
       return;
     }
 
-    ESP_LOGI(TAG, "Setting temperature to: %i", temperature);
+    ESP_LOGI(TAG, "Setting temperature to: %.1f", temperature);
     uint8_t command[CMD_SET_COMFORT_TEMPERATURE_LENGTH] = {(uint8_t) ((temperature + 20.0f) * 2.0f)};
     write_command_(CMD_SET_COMFORT_TEMPERATURE, command, sizeof(command));
   }
@@ -362,7 +362,7 @@ protected:
     if (index == 0) {
       encountered_seven_ = false;
       return byte == COMMAND_PREFIX;
-    }      
+    }
 
     if (index == 1) {
       if (byte == COMMAND_ACK)
@@ -394,7 +394,7 @@ protected:
         encountered_seven_ = true;
       } else {
         if (encountered_seven_)
-          ESP_LOGW(TAG, "No 0x07 after another one encoutered %02X instead at index.", byte, index);
+            ESP_LOGW(TAG, "No 0x07 after another one encountered %02X instead at index %u.", byte, index);
         encountered_seven_ = false;
       }
       return true;
@@ -562,7 +562,7 @@ protected:
         if (supply_fan_active != nullptr) {
           supply_fan_active->publish_state(msg[9] == 1);
         }
-        
+
         // Record current speeds for resetting them if needed.
         if (msg[0]) ventilation_levels_[0] = msg[0];
         if (msg[3]) ventilation_levels_[1] = msg[3];
@@ -571,7 +571,7 @@ protected:
         if (msg[2]) ventilation_levels_[4] = msg[2];
         if (msg[5]) ventilation_levels_[5] = msg[5];
         if (msg[10]) ventilation_levels_[6] = msg[10];
-        if (msg[11]) ventilation_levels_[7] = msg[11];        
+        if (msg[11]) ventilation_levels_[7] = msg[11];
         break;
       }
       case RES_GET_FAULTS: {
@@ -580,7 +580,7 @@ protected:
           uint8_t status = msg[8];
           filter_status->publish_state(status == 0 ? "Ok" : (status == 1 ? "Full" : "Unknown"));
         }
-        
+
         if (filter_full != nullptr)
           filter_full->publish_state(msg[8] != 0);
         break;
@@ -892,7 +892,7 @@ protected:
   }
 
   void get_error_status_() {
-    if (filter_status != nullptr || 
+    if (filter_status != nullptr ||
         filter_full != nullptr) {
       ESP_LOGD(TAG, "getting error status");
       write_command_(CMD_GET_FAULTS, nullptr, 0);
