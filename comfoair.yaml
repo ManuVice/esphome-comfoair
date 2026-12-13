@@ -55,7 +55,7 @@ uart:
     baud_rate: 9600
 
 # ============================================================
-# External Component – julianpas/esphome-comfoair
+# External Component – manuvice/esphome-comfoair
 # ============================================================
 external_components:
   - source:
